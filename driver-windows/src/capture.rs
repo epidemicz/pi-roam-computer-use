@@ -1,5 +1,5 @@
-//! The screen as Windows composes it (Desktop Duplication): the newest picture and which rectangles are new, the pointer
-//! drawn into it. No border is shown and nothing on the screen notices.
+//! The screen as Windows composes it (Desktop Duplication, or GDI without a DXGI output): the newest picture and which
+//! rectangles are new, the pointer drawn into it. No border is shown and nothing on the screen notices.
 
 use windows::Win32::Foundation::{HMODULE, POINT, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -17,13 +17,24 @@ use windows::Win32::Graphics::Dxgi::{
 	DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
 	IDXGIResource,
 };
-use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW, GetMonitorInfoW, HMONITOR, MONITORINFO};
+use windows::Win32::Graphics::Gdi::{
+	BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDCW, CreateDIBSection,
+	DEVMODEW, DIB_RGB_COLORS, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICE_MIRRORING_DRIVER, DISPLAY_DEVICE_PRIMARY_DEVICE,
+	DISPLAY_DEVICEW, DMDO_90, DMDO_270, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
+	EnumDisplaySettingsExW, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY, SelectObject,
+};
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{Interface, PCWSTR, Result};
 
-use crate::changes::Rect;
+use crate::changes::{Rect, differing};
 use crate::clock;
 use crate::pixels::Pixels;
+
+/// The DXGI objects for a display, when Windows offers them.
+struct DxgiDisplay {
+	adapter: IDXGIAdapter1,
+	output: IDXGIOutput1,
+}
 
 /// A display of this computer.
 pub struct Display {
@@ -33,8 +44,9 @@ pub struct Display {
 	/// Where it is on the desktop, in pixels.
 	pub area: RECT,
 	pub main: bool,
-	adapter: IDXGIAdapter1,
-	output: IDXGIOutput1,
+	/// The name GDI uses for this display, including its terminating zero.
+	device: Vec<u16>,
+	dxgi: Option<DxgiDisplay>,
 	turned: bool,
 }
 
@@ -42,32 +54,107 @@ pub struct Display {
 pub fn displays() -> Vec<Display> {
 	let mut found = Vec::new();
 	unsafe {
-		let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
-			return found;
-		};
-		for adapter in (0..).map_while(|at| factory.EnumAdapters1(at).ok()) {
-			for output in (0..).map_while(|at| adapter.EnumOutputs(at).ok()) {
-				let (Ok(about), Ok(output)) = (output.GetDesc(), output.cast::<IDXGIOutput1>()) else {
-					continue;
-				};
-				if !about.AttachedToDesktop.as_bool() {
-					continue;
+		if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+			for adapter in (0..).map_while(|at| factory.EnumAdapters1(at).ok()) {
+				for output in (0..).map_while(|at| adapter.EnumOutputs(at).ok()) {
+					let (Ok(about), Ok(output)) = (output.GetDesc(), output.cast::<IDXGIOutput1>()) else {
+						continue;
+					};
+					if !about.AttachedToDesktop.as_bool() {
+						continue;
+					}
+					let straight =
+						[DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED].contains(&about.Rotation);
+					found.push(Display {
+						id: found.len() as u32,
+						name: monitor_name(&about.DeviceName),
+						area: about.DesktopCoordinates,
+						main: is_main(about.Monitor),
+						device: wide_name(&about.DeviceName),
+						dxgi: Some(DxgiDisplay {
+							adapter: adapter.clone(),
+							output,
+						}),
+						turned: !straight,
+					});
 				}
-				let straight = [DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED].contains(&about.Rotation);
-				found.push(Display {
-					id: found.len() as u32,
-					name: monitor_name(&about.DeviceName),
-					area: about.DesktopCoordinates,
-					main: is_main(about.Monitor),
-					adapter: adapter.clone(),
-					output,
-					turned: !straight,
-				});
 			}
 		}
 	}
+	// A headless desktop can have no DXGI output. GDI still names its displays.
+	if found.is_empty() {
+		found = gdi_displays();
+	}
 	found.sort_by_key(|display| !display.main);
 	found
+}
+
+/// Displays through GDI, for a desktop without a DXGI output.
+fn gdi_displays() -> Vec<Display> {
+	let mut found = Vec::new();
+	unsafe {
+		for at in 0.. {
+			let mut about = DISPLAY_DEVICEW {
+				cb: size_of::<DISPLAY_DEVICEW>() as u32,
+				..Default::default()
+			};
+			if !EnumDisplayDevicesW(PCWSTR::null(), at, &mut about, 0).as_bool() {
+				break;
+			}
+			if !about.StateFlags.contains(DISPLAY_DEVICE_ACTIVE)
+				|| about.StateFlags.contains(DISPLAY_DEVICE_MIRRORING_DRIVER)
+			{
+				continue;
+			}
+			let device = wide_name(&about.DeviceName);
+			let mut mode = DEVMODEW {
+				dmSize: size_of::<DEVMODEW>() as u16,
+				dmDriverExtra: 0,
+				..Default::default()
+			};
+			if !EnumDisplaySettingsExW(
+				PCWSTR(device.as_ptr()),
+				ENUM_CURRENT_SETTINGS,
+				&mut mode,
+				Default::default(),
+			)
+			.as_bool()
+			{
+				continue;
+			}
+			let (Ok(width), Ok(height)) = (i32::try_from(mode.dmPelsWidth), i32::try_from(mode.dmPelsHeight)) else {
+				continue;
+			};
+			if width <= 0 || height <= 0 {
+				continue;
+			}
+			let position = mode.Anonymous1.Anonymous2.dmPosition;
+			let orientation = mode.Anonymous1.Anonymous2.dmDisplayOrientation;
+			found.push(Display {
+				id: found.len() as u32,
+				name: monitor_name(&about.DeviceName),
+				area: RECT {
+					left: position.x,
+					top: position.y,
+					right: position.x.saturating_add(width),
+					bottom: position.y.saturating_add(height),
+				},
+				main: about.StateFlags.contains(DISPLAY_DEVICE_PRIMARY_DEVICE),
+				device,
+				dxgi: None,
+				turned: orientation == DMDO_90 || orientation == DMDO_270,
+			});
+		}
+	}
+	found
+}
+
+/// A wide string with the zero its Windows API expects.
+fn wide_name(name: &[u16]) -> Vec<u16> {
+	let end = name.iter().position(|unit| *unit == 0).unwrap_or(name.len());
+	let mut name = name[..end].to_vec();
+	name.push(0);
+	name
 }
 
 fn is_main(monitor: HMONITOR) -> bool {
@@ -100,8 +187,8 @@ pub enum Missing {
 /// What a wait for the next picture brought: where it is new.
 pub type Next = std::result::Result<Vec<Rect>, Missing>;
 
-/// A display being captured.
-pub struct Capture {
+/// A display being captured through Desktop Duplication.
+struct DxgiCapture {
 	duplication: IDXGIOutputDuplication,
 	context: ID3D11DeviceContext,
 	/// Where a picture goes to be read by the processor.
@@ -116,13 +203,13 @@ pub struct Capture {
 	pub at: u64,
 }
 
-impl Capture {
-	/// Starts capturing `display`; fails while Windows shows a desktop of its own there.
-	pub fn start(display: &Display) -> Result<Self> {
+impl DxgiCapture {
+	/// Starts capturing through Desktop Duplication.
+	fn start(dxgi: &DxgiDisplay) -> Result<Self> {
 		unsafe {
 			let (mut device, mut context) = (None::<ID3D11Device>, None);
 			D3D11CreateDevice(
-				&display.adapter,
+				&dxgi.adapter,
 				D3D_DRIVER_TYPE_UNKNOWN,
 				HMODULE::default(),
 				D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -133,7 +220,7 @@ impl Capture {
 				Some(&mut context),
 			)?;
 			let (device, context) = (device.unwrap(), context.unwrap());
-			let duplication = display.output.DuplicateOutput(&device)?;
+			let duplication = dxgi.output.DuplicateOutput(&device)?;
 			let mode = duplication.GetDesc().ModeDesc;
 			let about = D3D11_TEXTURE2D_DESC {
 				Width: mode.Width,
@@ -149,7 +236,7 @@ impl Capture {
 			let mut shared = None;
 			device.CreateTexture2D(&about, None, Some(&mut shared))?;
 			let picture = Pixels::new(mode.Width as usize, mode.Height as usize);
-			Ok(Capture {
+			Ok(DxgiCapture {
 				duplication,
 				context,
 				shared: shared.unwrap(),
@@ -160,11 +247,6 @@ impl Capture {
 				at: 0,
 			})
 		}
-	}
-
-	/// Whether `display` can be captured: one turned on its side comes lying down.
-	pub fn can(display: &Display) -> bool {
-		!display.turned
 	}
 
 	/// Waits up to `patience` milliseconds for the next picture.
@@ -295,6 +377,214 @@ impl Capture {
 			self.context.Unmap(&self.shared, 0);
 		}
 		Ok(())
+	}
+}
+
+/// A capture through Desktop Duplication, or through GDI when duplication is unavailable.
+pub struct Capture {
+	inner: CaptureKind,
+}
+
+enum CaptureKind {
+	Dxgi(DxgiCapture),
+	Gdi(GdiCapture),
+}
+
+impl Capture {
+	/// Starts capturing `display`; GDI is the fallback when DXGI cannot duplicate it.
+	pub fn start(display: &Display) -> Result<Self> {
+		let mut dxgi_error = None;
+		if let Some(dxgi) = &display.dxgi {
+			match DxgiCapture::start(dxgi) {
+				Ok(capture) => {
+					return Ok(Capture {
+						inner: CaptureKind::Dxgi(capture),
+					});
+				}
+				Err(error) => {
+					eprintln!(
+						"computer-use: Desktop Duplication failed ({}); trying GDI",
+						error.message()
+					);
+					dxgi_error = Some(error);
+				}
+			}
+		}
+		match GdiCapture::start(display) {
+			Ok(capture) => Ok(Capture {
+				inner: CaptureKind::Gdi(capture),
+			}),
+			Err(error) => Err(dxgi_error.unwrap_or(error)),
+		}
+	}
+
+	/// Whether `display` can be captured: one turned on its side comes lying down.
+	pub fn can(display: &Display) -> bool {
+		!display.turned
+	}
+
+	/// Waits up to `patience` milliseconds for the next picture.
+	pub fn next(&mut self, patience: u32) -> Next {
+		match &mut self.inner {
+			CaptureKind::Dxgi(capture) => capture.next(patience),
+			CaptureKind::Gdi(capture) => capture.next(patience),
+		}
+	}
+
+	pub fn shown(&self) -> &Pixels {
+		match &self.inner {
+			CaptureKind::Dxgi(capture) => &capture.shown,
+			CaptureKind::Gdi(capture) => &capture.shown,
+		}
+	}
+
+	pub fn at(&self) -> u64 {
+		match &self.inner {
+			CaptureKind::Dxgi(capture) => capture.at,
+			CaptureKind::Gdi(capture) => capture.at,
+		}
+	}
+}
+
+/// A full-screen GDI capture. The DIB is top-down and blue first, like `Pixels`.
+struct GdiCapture {
+	screen: HDC,
+	context: HDC,
+	bitmap: HBITMAP,
+	old: HGDIOBJ,
+	bits: *mut u8,
+	/// The last picture, for finding what changed without DXGI's dirty rectangles.
+	previous: Pixels,
+	shown: Pixels,
+	first: bool,
+	at: u64,
+}
+
+impl GdiCapture {
+	fn start(display: &Display) -> Result<Self> {
+		unsafe {
+			let screen = CreateDCW(PCWSTR::null(), PCWSTR(display.device.as_ptr()), PCWSTR::null(), None);
+			if screen.is_invalid() {
+				return Err(windows::core::Error::from_thread());
+			}
+			let context = CreateCompatibleDC(Some(screen));
+			if context.is_invalid() {
+				let _ = DeleteDC(screen);
+				return Err(windows::core::Error::from_thread());
+			}
+			let width = display.area.right.saturating_sub(display.area.left);
+			let height = display.area.bottom.saturating_sub(display.area.top);
+			if width <= 0 || height <= 0 {
+				let _ = DeleteDC(context);
+				let _ = DeleteDC(screen);
+				return Err(windows::core::Error::from_hresult(
+					windows::Win32::Foundation::E_INVALIDARG,
+				));
+			}
+			let picture = Pixels::new(width as usize, height as usize);
+			let info = BITMAPINFO {
+				bmiHeader: BITMAPINFOHEADER {
+					biSize: size_of::<BITMAPINFOHEADER>() as u32,
+					biWidth: width,
+					// A negative height makes the rows top-down.
+					biHeight: -height,
+					biPlanes: 1,
+					biBitCount: 32,
+					biCompression: BI_RGB.0,
+					biSizeImage: picture.bytes.len() as u32,
+					..Default::default()
+				},
+				..Default::default()
+			};
+			let mut bits = std::ptr::null_mut();
+			let bitmap = match CreateDIBSection(Some(context), &info, DIB_RGB_COLORS, &mut bits, None, 0) {
+				Ok(bitmap) => bitmap,
+				Err(error) => {
+					let _ = DeleteDC(context);
+					let _ = DeleteDC(screen);
+					return Err(error);
+				}
+			};
+			if bits.is_null() {
+				let _ = DeleteObject(bitmap.into());
+				let _ = DeleteDC(context);
+				let _ = DeleteDC(screen);
+				return Err(windows::core::Error::from_thread());
+			}
+			let old = SelectObject(context, bitmap.into());
+			if old.is_invalid() {
+				let _ = DeleteObject(bitmap.into());
+				let _ = DeleteDC(context);
+				let _ = DeleteDC(screen);
+				return Err(windows::core::Error::from_thread());
+			}
+			Ok(GdiCapture {
+				screen,
+				context,
+				bitmap,
+				old,
+				bits: bits.cast::<u8>(),
+				previous: picture.clone(),
+				shown: picture,
+				first: true,
+				at: 0,
+			})
+		}
+	}
+
+	/// Copies the composed screen and names the squares that changed.
+	unsafe fn read(&mut self) -> Result<Vec<Rect>> {
+		unsafe {
+			BitBlt(
+				self.context,
+				0,
+				0,
+				self.shown.width as i32,
+				self.shown.height as i32,
+				Some(self.screen),
+				0,
+				0,
+				SRCCOPY | CAPTUREBLT,
+			)?;
+		}
+		let bits = unsafe { std::slice::from_raw_parts(self.bits, self.shown.bytes.len()) };
+		self.shown.bytes.copy_from_slice(bits);
+		let new = if self.first {
+			self.first = false;
+			vec![self.shown.whole()]
+		} else {
+			differing(
+				&self.shown.bytes,
+				&self.previous.bytes,
+				self.shown.width * 4,
+				&[self.shown.whole()],
+			)
+		};
+		self.previous.clone_from(&self.shown);
+		self.at = clock::micros(None);
+		Ok(new)
+	}
+
+	fn next(&mut self, patience: u32) -> Next {
+		std::thread::sleep(std::time::Duration::from_millis(u64::from(patience)));
+		match unsafe { self.read() } {
+			Ok(new) => Ok(new),
+			Err(error) => {
+				eprintln!("computer-use: GDI screen capture failed: {error:?}");
+				Err(Missing::Lost)
+			}
+		}
+	}
+}
+
+impl Drop for GdiCapture {
+	fn drop(&mut self) {
+		unsafe {
+			let _ = SelectObject(self.context, self.old);
+			let _ = DeleteObject(self.bitmap.into());
+			let _ = DeleteDC(self.context);
+			let _ = DeleteDC(self.screen);
+		}
 	}
 }
 
