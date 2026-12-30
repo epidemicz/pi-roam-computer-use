@@ -138,6 +138,7 @@ export const ScreenRequest = union([
 	obj({
 		do: lit("view"),
 		codecs: arr(oneOf("hevc", "h264"), { max: 2 }),
+		encoding: opt(oneOf("auto", "hardware", "software")),
 		width: int({ min: 0, max: 65_535 }),
 		height: int({ min: 0, max: 65_535 }),
 		display: opt(int({ min: 0, max: 0xffff_ffff })),

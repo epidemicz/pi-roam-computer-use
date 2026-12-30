@@ -251,7 +251,9 @@ covered windows work in all of them.
 - **Typing on the screen** waits for the app after each letter: Notepad and other newer apps lose letters otherwise. A long
   paste takes its time, and holds the others up meanwhile. On our slow test PC about one letter in 500 still went wrong in
   Notepad: look at what you typed there.
-- **The screen** is H.264, encoded by the graphics card where Windows offers that, else by the processor. A display turned on
+- **The screen** is H.264, encoded by the graphics card where Windows offers that, else by the processor. The Windows view
+  request's `encoding` option can choose `auto`, `hardware`, or `software`; failures say which encoder attempts failed. A
+  display turned on
   its side can't be shown. On a Mac's keyboard cmd is Ctrl.
 - **Nothing on the PC shows that it is watched**, and there is no menu to end it as on a Mac. The person there can lock the
   screen: that ends every view. The driver notices the PC's own mouse and keys from its start to its end, to stay out of

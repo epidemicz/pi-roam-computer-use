@@ -18,7 +18,7 @@ use serde_json::{Map, Value, json};
 pub const PROTOCOL: u32 = 2;
 
 /// The driver's version, the tag of its release: a new one for every change of the driver.
-pub const DRIVER: &str = "driver-windows-v3";
+pub const DRIVER: &str = "driver-windows-v4";
 
 /// The kinds of messages.
 pub mod kind {
@@ -49,6 +49,19 @@ pub fn fields(value: Value) -> Fields {
 		Value::Object(fields) => fields,
 		_ => Fields::new(),
 	}
+}
+
+/// How the Windows driver chooses a video encoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Encoding {
+	/// The graphics card first, then the processor.
+	#[default]
+	Auto,
+	/// Only the graphics card.
+	Hardware,
+	/// The processor only.
+	Software,
 }
 
 /// A request: `do` and the fields its action takes.
@@ -95,6 +108,8 @@ pub struct Request {
 	/// The live view: which screen, the codecs in order of preference, the largest picture, the stream to end.
 	pub display: Option<u32>,
 	pub codecs: Vec<String>,
+	/// How the Windows driver chooses a video encoder.
+	pub encoding: Encoding,
 	pub width: Option<u32>,
 	pub height: Option<u32>,
 	pub stream: Option<u32>,
@@ -435,6 +450,20 @@ mod tests {
 		);
 		assert_eq!(refused(r#"{"do":"view","display":-1}"#), Some("bad_request"));
 		assert_eq!(refused(r#"{"do":"scroll","dy":-10000,"x":100000}"#), None);
+	}
+
+	#[test]
+	fn view_encoding_is_read_or_refused() {
+		let request = Request::read(br#"{"do":"view","encoding":"software"}"#).unwrap();
+		assert_eq!(request.encoding, Encoding::Software);
+		let request = Request::read(br#"{"do":"view"}"#).unwrap();
+		assert_eq!(request.encoding, Encoding::Auto);
+		assert_eq!(
+			Request::read(br#"{"do":"view","encoding":"other"}"#)
+				.err()
+				.map(|failure| failure.code),
+			Some("bad_request")
+		);
 	}
 
 	#[test]

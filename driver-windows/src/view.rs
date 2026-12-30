@@ -16,7 +16,7 @@ use crate::awake;
 use crate::capture::{Capture, Display, displays};
 use crate::caret;
 use crate::changes::{Rect, SoftPlaces, joined};
-use crate::encode::{Codec, Encoder, Media};
+use crate::encode::{Codec, Encoder, Media, StartError, windows_error};
 use crate::input;
 use crate::line::{Budget, Line};
 use crate::pixels::{Pixels, Scaler, to_nv12};
@@ -27,7 +27,7 @@ use crate::screenshot::{Picture, png};
 use crate::session::elevated_above;
 use crate::system::{desktop_shown, need_desktop};
 use crate::turn;
-use crate::wire::{Failure, Fields, Output, Request, failure, fields, kind};
+use crate::wire::{Encoding, Failure, Fields, Output, Request, failure, fields, kind};
 
 /// How long a place is quiet before it is sent sharp.
 const QUIET: Duration = Duration::from_millis(250);
@@ -134,6 +134,7 @@ impl Views {
 			id,
 			display,
 			codecs,
+			encoding: request.encoding,
 			viewer: size,
 			grip: own_grip,
 		};
@@ -325,11 +326,19 @@ fn wait_unlocked(mail: &Mutex<Mail>) -> bool {
 struct Wanted {
 	id: u32,
 	display: u32,
-	/// In the viewer's order of preference.
+	/// The viewer's order of preference.
 	codecs: Vec<Codec>,
+	/// How the encoder is chosen.
+	encoding: Encoding,
 	/// The pixels the viewer shows it in.
 	viewer: (u32, u32),
 	grip: Arc<Grip>,
+}
+
+/// A refusal with all the encoder attempts that failed.
+fn start_failure(error: StartError) -> Failure {
+	let StartError { message, attempts } = error;
+	failure("unsupported", message).with(fields(json!({ "encoderFailures": attempts })))
 }
 
 /// How a stream's start went: what its request answers, and how to wake it.
@@ -380,6 +389,8 @@ fn run(wanted: &Wanted, mail: &Mutex<Mail>, output: &Output, started: &mpsc::Sen
 struct Stream<'a> {
 	id: u32,
 	codec: Codec,
+	/// How the Windows driver chooses a video encoder.
+	encoding: Encoding,
 	output: &'a Output,
 	/// Where the display was when this began.
 	place: Option<Area>,
@@ -411,16 +422,20 @@ struct Stream<'a> {
 impl<'a> Stream<'a> {
 	fn start(wanted: &Wanted, output: &'a Output) -> Result<Self, Failure> {
 		let &Wanted {
-			id, display, viewer, ..
+			id,
+			display,
+			viewer,
+			encoding,
+			..
 		} = wanted;
 		let screen = Screen::watch(display)?;
 		let full = (screen.picture.width, screen.picture.height);
 		let size = fitting(full, viewer);
-		let mut last = failure("unsupported", "this computer has no video encoder");
 		let now = Instant::now();
 		let line = Line::new(now);
+		let mut failures: Vec<StartError> = Vec::new();
 		for &codec in &wanted.codecs {
-			match Encoder::start(codec, (size.0 as u32, size.1 as u32), line.rate()) {
+			match Encoder::start(codec, (size.0 as u32, size.1 as u32), line.rate(), encoding) {
 				Ok(encoder) => {
 					return Ok(Stream {
 						scaler: Scaler::new(full, size),
@@ -438,6 +453,7 @@ impl<'a> Stream<'a> {
 						pointed: now,
 						id,
 						codec,
+						encoding,
 						output,
 						place: place(display),
 						encoder,
@@ -445,10 +461,22 @@ impl<'a> Stream<'a> {
 						viewer,
 					});
 				}
-				Err(error) => last = failure("unsupported", format!("no video encoder: {}", error.message())),
+				Err(error) => failures.push(error),
 			}
 		}
-		Err(last)
+		if failures.is_empty() {
+			return Err(failure("unsupported", "this computer has no video encoder"));
+		}
+		let message = failures
+			.iter()
+			.map(|error| error.message.as_str())
+			.collect::<Vec<_>>()
+			.join("; ");
+		let attempts = failures
+			.into_iter()
+			.flat_map(|error| error.attempts)
+			.collect::<Vec<_>>();
+		Err(failure("unsupported", message).with(fields(json!({ "encoderFailures": attempts }))))
 	}
 
 	/// What the `view` request answers.
@@ -539,7 +567,53 @@ impl<'a> Stream<'a> {
 		let key = std::mem::take(&mut self.wants_key);
 		let changed = std::mem::take(&mut self.changed);
 		let new = if key { vec![self.sent.whole()] } else { changed };
-		let Some(data) = self.encoder.encode(&self.frame, self.captured, key)? else {
+		let encoded = self.encoder.encode(&self.frame, self.captured, key);
+		let data = match encoded {
+			Ok(data) => data,
+			Err(error) if self.encoding == Encoding::Auto && self.encoder.hardware => {
+				let hardware = windows_error(&error);
+				let software = match Encoder::start(
+					self.codec,
+					(self.sent.width as u32, self.sent.height as u32),
+					self.line.rate(),
+					Encoding::Software,
+				) {
+					Ok(encoder) => encoder,
+					Err(fallback) => {
+						let StartError { message, attempts } = fallback;
+						return Err(failure(
+							"failed",
+							format!(
+								"hardware encoding failed: {hardware}; software fallback could not start: {message}"
+							),
+						)
+						.with(fields(json!({ "encoderFailures": attempts }))));
+					}
+				};
+				self.encoder = software;
+				self.encoder.encode(&self.frame, self.captured, key).map_err(|error| {
+					failure(
+						"failed",
+						format!(
+							"hardware encoding failed: {hardware}; software encoding failed: {}",
+							windows_error(&error)
+						),
+					)
+				})?
+			}
+			Err(error) => {
+				let kind = if self.encoder.hardware { "hardware" } else { "software" };
+				return Err(failure(
+					"failed",
+					format!(
+						"{kind} encoding failed for {}: {}",
+						self.codec.name(),
+						windows_error(&error)
+					),
+				));
+			}
+		};
+		let Some(data) = data else {
 			// Left out to keep the bit rate: the next has to show it too.
 			self.wants_key = key;
 			self.changed = new;
@@ -640,7 +714,13 @@ impl<'a> Stream<'a> {
 		if size == (self.sent.width, self.sent.height) {
 			return Ok(());
 		}
-		self.encoder = Encoder::start(self.codec, (size.0 as u32, size.1 as u32), self.line.rate())?;
+		self.encoder = Encoder::start(
+			self.codec,
+			(size.0 as u32, size.1 as u32),
+			self.line.rate(),
+			self.encoding,
+		)
+		.map_err(start_failure)?;
 		self.scaler = Scaler::new(full, size);
 		self.sent = Pixels::new(size.0, size.1);
 		self.frame = vec![0; size.0 * size.1 * 3 / 2];

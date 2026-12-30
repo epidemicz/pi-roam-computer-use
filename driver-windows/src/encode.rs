@@ -9,6 +9,8 @@ use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Variant::VARIANT;
 use windows::core::{GUID, Interface, Result};
 
+use crate::wire::Encoding;
+
 /// A codec, by the name viewers ask for it and its number in a picture's header.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Codec {
@@ -69,6 +71,15 @@ const PATIENCE: Duration = Duration::from_secs(2);
 /// The pictures per second an encoder is told to expect.
 const PICTURES: u64 = 60;
 
+/// Why no encoder could start, with every attempt that failed.
+#[derive(Debug)]
+pub struct StartError {
+	/// The whole reason, for a person or an agent.
+	pub message: String,
+	/// Each enumeration or encoder failure, with its Windows error.
+	pub attempts: Vec<String>,
+}
+
 /// An encoder at work.
 pub struct Encoder {
 	transform: IMFTransform,
@@ -87,18 +98,54 @@ pub struct Encoder {
 }
 
 impl Encoder {
-	/// Starts the best encoder there is for `codec` at `width` by `height` pixels and `rate` bits per second.
-	pub fn start(codec: Codec, (width, height): (u32, u32), rate: u32) -> Result<Self> {
-		let mut last = MF_E_TOPO_CODEC_NOT_FOUND.into();
-		for hardware in [true, false] {
-			for candidate in candidates(codec, hardware)? {
-				match Self::with(&candidate, codec, (width, height), rate, hardware) {
-					Ok(encoder) => return Ok(encoder),
-					Err(error) => last = error,
+	/// Starts the best encoder for `codec` at `width` by `height` pixels and `rate` bits per second, in `encoding`'s order.
+	/// Every failed attempt is kept: a hardware failure must not hide a useful software failure, or prevent the fallback.
+	pub fn start(
+		codec: Codec,
+		(width, height): (u32, u32),
+		rate: u32,
+		encoding: Encoding,
+	) -> std::result::Result<Self, StartError> {
+		let modes: &[bool] = match encoding {
+			Encoding::Auto => &[true, false],
+			Encoding::Hardware => &[true],
+			Encoding::Software => &[false],
+		};
+		let mut attempts = Vec::new();
+		for &hardware in modes {
+			let kind = if hardware { "hardware" } else { "software" };
+			match candidates(codec, hardware) {
+				Ok(found) => {
+					if found.is_empty() {
+						attempts.push(format!("{kind}: no {} encoder found", codec.name()));
+					}
+					for (at, candidate) in found.iter().enumerate() {
+						match Self::with(candidate, codec, (width, height), rate, hardware) {
+							Ok(encoder) => return Ok(encoder),
+							Err(error) => {
+								let label = candidate_name(candidate)
+									.map_or_else(|| format!("#{}", at + 1), |name| format!("'{name}'"));
+								attempts.push(format!("{kind} encoder {label}: {}", windows_error(&error)));
+							}
+						}
+					}
 				}
+				Err(error) => attempts.push(format!("{kind} enumeration: {}", windows_error(&error))),
 			}
 		}
-		Err(last)
+		let mode = match encoding {
+			Encoding::Auto => "auto (hardware, then software)",
+			Encoding::Hardware => "hardware only",
+			Encoding::Software => "software only",
+		};
+		Err(StartError {
+			message: format!(
+				"no {} video encoder at {width} by {height} pixels with {mode} encoding: {}",
+				codec.name(),
+				attempts.join("; ")
+			),
+			attempts,
+		})
 	}
 
 	fn with(candidate: &IMFActivate, codec: Codec, size: (u32, u32), rate: u32, hardware: bool) -> Result<Self> {
@@ -307,21 +354,47 @@ fn starts_with_parameters(data: &[u8]) -> bool {
 	units.take(3).any(|first| first & 0x1f == 7 || first >> 1 & 0x3f == 32)
 }
 
+/// The Windows error with its HRESULT, so a refusal says what failed rather than only `no video encoder`.
+pub fn windows_error(error: &windows::core::Error) -> String {
+	format!("{} ({:#010x})", error.message(), error.code().0)
+}
+
+/// The friendly name of a Media Foundation encoder, where Windows provides one.
+fn candidate_name(candidate: &IMFActivate) -> Option<String> {
+	unsafe {
+		let length = candidate.GetStringLength(&MFT_FRIENDLY_NAME_Attribute).ok()? as usize;
+		let mut buffer = vec![0; length + 1];
+		let mut written: u32 = 0;
+		candidate
+			.GetString(
+				&MFT_FRIENDLY_NAME_Attribute,
+				&mut buffer,
+				Some(&mut written as *mut u32),
+			)
+			.ok()?;
+		let used = (written as usize).min(buffer.len());
+		let name = String::from_utf16_lossy(&buffer[..used]).trim().to_owned();
+		(!name.is_empty()).then_some(name)
+	}
+}
+
 /// The encoders of this computer for `codec`: the graphics card's, or those of the processor.
 fn candidates(codec: Codec, hardware: bool) -> Result<Vec<IMFActivate>> {
 	let wanted = MFT_REGISTER_TYPE_INFO {
 		guidMajorType: MFMediaType_Video,
 		guidSubtype: codec.subtype(),
 	};
+	// Both synchronous and asynchronous Media Foundation encoders can be software. Asking for sync alone misses
+	// Microsoft's async encoders, and a hardware enumeration error must not stop the software search.
 	let kind = if hardware {
-		MFT_ENUM_FLAG_HARDWARE
+		MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SYNCMFT.0
 	} else {
-		MFT_ENUM_FLAG_SYNCMFT
+		MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_SYNCMFT.0
 	};
 	let mut found: *mut Option<IMFActivate> = std::ptr::null_mut();
 	let mut count = 0;
 	unsafe {
-		let flags = MFT_ENUM_FLAG(kind.0 | MFT_ENUM_FLAG_SORTANDFILTER.0);
+		let flags = MFT_ENUM_FLAG(kind | MFT_ENUM_FLAG_SORTANDFILTER.0);
 		MFTEnumEx(
 			MFT_CATEGORY_VIDEO_ENCODER,
 			flags,

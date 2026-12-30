@@ -107,11 +107,15 @@ its field. What a request read or saw is not told once the screen is locked, how
 
 ## The live view
 
-`{ do: "view", display?, codecs, width, height }` starts a stream with the request's own id: `codecs` in the viewer's order
+`{ do: "view", display?, codecs, width, height, encoding? }` starts a stream with the request's own id: `codecs` in the viewer's order
 of preference (`"hevc"`, `"h264"`), `width` and `height` what it shows, in pixels. It answers `{ codec, width, height,
 displays: [{ display, name, width, height, main }], system?, hardware? }`, `codec` the one taken, `system` where the
 keyboard is not a Mac's (`windows`), `hardware` whether the graphics card encodes. `{ do: "unview", stream }` ends it, also
 before it started: nothing is captured then, whatever answers late.
+
+The Windows driver also accepts `encoding`: `"auto"` (the default: hardware, then software), `"hardware"` (hardware only),
+or `"software"` (only the processor). If no encoder starts, the failure's `encoderFailures` lists each enumeration or
+encoder attempt and its Windows HRESULT. An automatic hardware failure during encoding also tries software.
 
 `{ do: "control", stream, on }` gives the viewer the mouse and keyboard, or takes them: `{ controls }`. A viewer has neither
 until then, and what it sends is dropped. Given back they are gone at once: what is held comes up, and what was sent and not
