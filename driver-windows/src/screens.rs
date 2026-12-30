@@ -396,7 +396,7 @@ impl Shared {
 /// Starts capturing display `id`.
 fn begin(id: u32) -> Result<Capture, Failure> {
 	let all = displays();
-	let display = all.iter().find(|display| display.id == id);
+	let display = all.into_iter().find(|display| display.id == id);
 	let display = display.ok_or_else(|| failure("no_display", "the display is gone"))?;
 	Capture::start(display).map_err(|error| {
 		failure(

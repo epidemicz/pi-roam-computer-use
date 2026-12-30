@@ -199,6 +199,8 @@ struct DxgiCapture {
 	pointer: Pointer,
 	/// Nothing has come yet: the first picture is new everywhere.
 	first: bool,
+	/// When this capture started, for deciding whether DXGI is producing no picture at all.
+	first_since: std::time::Instant,
 	/// When the newest picture came, by the computer's clock in microseconds.
 	pub at: u64,
 }
@@ -244,6 +246,7 @@ impl DxgiCapture {
 				shown: picture,
 				pointer: Pointer::default(),
 				first: true,
+				first_since: std::time::Instant::now(),
 				at: 0,
 			})
 		}
@@ -383,6 +386,8 @@ impl DxgiCapture {
 /// A capture through Desktop Duplication, or through GDI when duplication is unavailable.
 pub struct Capture {
 	inner: CaptureKind,
+	/// The GDI name and place, kept so a capture that gives no first DXGI picture can change over.
+	display: Display,
 }
 
 enum CaptureKind {
@@ -391,14 +396,15 @@ enum CaptureKind {
 }
 
 impl Capture {
-	/// Starts capturing `display`; GDI is the fallback when DXGI cannot duplicate it.
-	pub fn start(display: &Display) -> Result<Self> {
+	/// Starts capturing `display`; GDI is the fallback when DXGI cannot duplicate it or give a first picture.
+	pub fn start(display: Display) -> Result<Self> {
 		let mut dxgi_error = None;
 		if let Some(dxgi) = &display.dxgi {
 			match DxgiCapture::start(dxgi) {
 				Ok(capture) => {
 					return Ok(Capture {
 						inner: CaptureKind::Dxgi(capture),
+						display,
 					});
 				}
 				Err(error) => {
@@ -410,9 +416,10 @@ impl Capture {
 				}
 			}
 		}
-		match GdiCapture::start(display) {
+		match GdiCapture::start(&display) {
 			Ok(capture) => Ok(Capture {
 				inner: CaptureKind::Gdi(capture),
+				display,
 			}),
 			Err(error) => Err(dxgi_error.unwrap_or(error)),
 		}
@@ -425,9 +432,32 @@ impl Capture {
 
 	/// Waits up to `patience` milliseconds for the next picture.
 	pub fn next(&mut self, patience: u32) -> Next {
-		match &mut self.inner {
+		let next = match &mut self.inner {
 			CaptureKind::Dxgi(capture) => capture.next(patience),
 			CaptureKind::Gdi(capture) => capture.next(patience),
+		};
+		let fallback = match &self.inner {
+			CaptureKind::Dxgi(capture) => {
+				capture.first
+					&& (matches!(&next, Err(Missing::Lost))
+						|| matches!(&next, Err(Missing::Quiet))
+							&& capture.first_since.elapsed() >= std::time::Duration::from_millis(1500))
+			}
+			CaptureKind::Gdi(_) => false,
+		};
+		if !fallback {
+			return next;
+		}
+		eprintln!("computer-use: Desktop Duplication gave no first picture; trying GDI");
+		match GdiCapture::start(&self.display) {
+			Ok(capture) => {
+				self.inner = CaptureKind::Gdi(capture);
+				self.next(patience)
+			}
+			Err(error) => {
+				eprintln!("computer-use: GDI fallback failed: {error:?}");
+				Err(Missing::Lost)
+			}
 		}
 	}
 
