@@ -15,6 +15,9 @@ import type { Why } from "./turns.ts";
 /** A size in the device's pixels. */
 export type Size = { readonly width: number; readonly height: number };
 
+/** How the computer chooses a video encoder. */
+export type EncodingMode = "auto" | "hardware" | "software";
+
 /** How a screen stands, for the person. */
 export type ScreenState = {
 	readonly link: LinkState;
@@ -126,6 +129,7 @@ export class ScreenSession {
 	readonly #link: ScreenLink;
 	#state = OPENING;
 	#view = NO_VIEW;
+	#encoding: EncodingMode;
 	#hidden: ReturnType<typeof setTimeout> | undefined;
 	#isFront = true;
 	readonly #onAway: () => void;
@@ -162,7 +166,10 @@ export class ScreenSession {
 		display?: number,
 		/** The computer's own pointer is there now, and looks like that. */
 		onPointer: (at: Spot, shape: string) => void = () => {},
+		/** The encoding mode chosen on this device. */
+		encoding: () => EncodingMode = () => "auto",
 	) {
+		this.#encoding = encoding();
 		this.#onPointer = onPointer;
 		this.#onAway = onAway;
 		if (display !== undefined) this.#state = { ...this.#state, display };
@@ -236,6 +243,13 @@ export class ScreenSession {
 		else this.#blank();
 	}
 
+	/** Chooses the encoder and starts another view when one is already being asked for or shown. */
+	setEncoding(encoding: EncodingMode): void {
+		if (encoding === this.#encoding) return;
+		this.#encoding = encoding;
+		if (this.#view.kind !== "none") void this.view();
+	}
+
 	/** The person asks for the pictures, of display `display` from now on where one is given. */
 	async view(display = this.#state.display): Promise<void> {
 		// Nothing of the last view stays: neither its picture, which another display's is easily taken for, nor its lock.
@@ -259,6 +273,7 @@ export class ScreenSession {
 			const answer = await this.#link.ask({
 				do: "view",
 				codecs: [...codecs.keys()],
+				encoding: this.#encoding,
 				...this.#shown(),
 				...which,
 			});

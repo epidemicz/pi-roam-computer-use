@@ -45,6 +45,14 @@ const HoldTold = plugin(computerPlugin.name).pageSlot<boolean>("hold-told", {
 	initial: false,
 	stored: { version: 1, schema: bool() },
 });
+
+/** How the computer chooses a video encoder, remembered on this device. */
+const Encoding = oneOf("auto", "hardware", "software");
+type Encoding = Static<typeof Encoding>;
+const EncodingChoice = plugin(computerPlugin.name).pageSlot<Encoding>("encoding", {
+	initial: "auto",
+	stored: { version: 1, schema: Encoding },
+});
 const HINT_MS = 7000;
 
 /** What a person is told of what was left out. */
@@ -69,6 +77,7 @@ export function OpenScreen({
 	display,
 	isFront,
 	onClose,
+	onBack,
 	onClosed,
 	onDisplay,
 }: {
@@ -84,6 +93,8 @@ export function OpenScreen({
 	readonly isFront: boolean;
 	/** Ends it for everyone in the session. */
 	readonly onClose: () => void;
+	/** Leaves this screen and shows the computer list again. */
+	readonly onBack: () => void;
 	/** It was ended for everyone, or nobody shows it any more. */
 	readonly onClosed: () => void;
 	readonly onDisplay: (display: number, label: string) => void;
@@ -95,6 +106,9 @@ export function OpenScreen({
 	const [state, setState] = useState<ScreenState>(OPENING);
 	const [keys, setKeys] = useState(0);
 	const [touch, setTouch] = usePageSlot(Touch);
+	const [encoding, setEncoding] = usePageSlot(EncodingChoice);
+	const encodingNow = useRef(encoding);
+	encodingNow.current = encoding;
 	/** What it showed last, while another tab was in front. */
 	const last = useRef<HTMLCanvasElement>(null);
 	const ask = useEffectEvent(attach);
@@ -135,12 +149,16 @@ export function OpenScreen({
 			() => kept(),
 			first(),
 			(at, shape) => stage.current?.moved(at, shape),
+			() => encodingNow.current,
 		);
 		session.current = opened;
 		opened.start();
 		return () => opened.stop();
 	}, []);
 	useEffect(() => session.current?.setFront(isFront), [isFront]);
+	useEffect(() => {
+		session.current?.setEncoding(encoding);
+	}, [encoding]);
 	const isShowing = useRef(display);
 	useEffect(() => {
 		if (isShowing.current === display) return;
@@ -241,6 +259,8 @@ export function OpenScreen({
 					<ScreenSheet
 						isFitted={() => stage.current?.isFitted() === true}
 						isTrackpad={touch === "trackpad"}
+						encoding={encoding}
+						onEncoding={setEncoding}
 						mayUse={mayUse}
 						onClose={onClose}
 						onDisplay={onDisplay}
@@ -287,6 +307,7 @@ export function OpenScreen({
 				) : null}
 				<Notice
 					again={() => void session.current?.view()}
+					back={onBack}
 					controlAgain={async () => {
 						// A driver that lacked the permission was replaced: its pictures come anew, then the control.
 						await session.current?.view();
@@ -339,6 +360,7 @@ function Notice({
 	machine,
 	workspace,
 	again,
+	back,
 	controlAgain,
 	watch,
 }: {
@@ -347,31 +369,37 @@ function Notice({
 	readonly workspace: WorkspaceId;
 	/** Asks for the pictures again; for control; and leaves it at watching. */
 	readonly again: () => void;
+	readonly back: () => void;
 	readonly controlAgain: () => void;
 	readonly watch: () => void;
 }) {
 	const { t } = useMessages(messages);
 	const text = useMessageText();
 	const wordsOf = ({ said, message }: Problem) => (said === undefined ? message : text(said));
-	const note = (content: ReactNode) => (
+	const note = (content: ReactNode, withBack = false) => (
 		<div className={styles.note} data-screen-note={(state.problem ?? state.controlProblem)?.code ?? state.link}>
 			{content}
+			{withBack ? (
+				<Button data-screen-back="" onClick={back}>
+					{t("backToMachines")}
+				</Button>
+			) : null}
 		</div>
 	);
 	switch (state.link) {
 		case "connecting":
 			return note(t("connecting"));
 		case "lost":
-			return note(t("reconnecting"));
+			return note(t("reconnecting"), true);
 		case "forbidden":
-			return note(t("notAllowed"));
+			return note(t("notAllowed"), true);
 		case "gone":
 		case "closed":
-			return note(t("gone"));
+			return note(t("gone"), true);
 		case "open":
 			break;
 	}
-	if (state.locked) return note(t("screenLocked"));
+	if (state.locked) return note(t("screenLocked"), true);
 	if (state.problem === undefined && state.controlProblem !== undefined) {
 		const { code } = state.controlProblem;
 		return note(
@@ -383,6 +411,7 @@ function Notice({
 				)}
 				<Button onClick={watch}>{t("watchInstead")}</Button>
 			</>,
+			true,
 		);
 	}
 	if (state.problem === undefined) {
@@ -396,21 +425,23 @@ function Notice({
 				</span>
 				<Button onClick={again}>{t("again")}</Button>
 			</>,
+			true,
 		);
 	}
 	switch (state.problem.code) {
 		case "no_codecs":
-			return note(t("noCodecs"));
+			return note(t("noCodecs"), true);
 		case "locked":
-			return note(<LockedNote again={again} />);
+			return note(<LockedNote again={again} />, true);
 		case "not_permitted":
-			return note(<PermissionNote again={again} machine={machine} workspace={workspace} />);
+			return note(<PermissionNote again={again} machine={machine} workspace={workspace} />, true);
 		case "stopped_there":
 			return note(
 				<>
 					{t("stoppedThere")}
 					<Button onClick={again}>{t("showAgain")}</Button>
 				</>,
+				true,
 			);
 		default:
 			return note(
@@ -418,6 +449,7 @@ function Notice({
 					{t("stopped", wordsOf(state.problem))}
 					<Button onClick={again}>{t("again")}</Button>
 				</>,
+				true,
 			);
 	}
 }

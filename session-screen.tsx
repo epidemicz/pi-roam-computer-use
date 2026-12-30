@@ -91,7 +91,7 @@ function Pane({
 	const shown =
 		screens.kind === "ready" ? screens.held.data.tabs.rows.find((row) => row.tab === tab)?.machine : undefined;
 	useEffect(() => (shown === undefined ? undefined : noteTab(tab, session, shown)), [tab, session, shown]);
-	/** Closed for everyone: it is not there again by itself for who may use it. */
+	/** Closed for everyone, or this page went back to the computer list. */
 	const [isClosed, setClosed] = useState(false);
 	if (screens.kind === "unavailable" || machines.kind === "unavailable") return <NotAvailable />;
 	const failed = [screens, machines].find((hold) => hold.kind === "failed");
@@ -140,6 +140,7 @@ function Pane({
 					machine={machine}
 					mayUse={mayUse}
 					onClose={() => void run((ctx) => plain.close({ machine }, ctx))}
+					onBack={() => setClosed(true)}
 					onClosed={() => (mayUse ? setClosed(true) : closed())}
 					onDisplay={(one, label) => show({ machine, display: one, label })}
 					overlap={overlap}

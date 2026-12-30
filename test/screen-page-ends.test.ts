@@ -137,6 +137,23 @@ it("offers to try again when the screen was locked just as it was asked for", BR
 	}
 });
 
+it("offers a way back to the computer list when a screen fails", BROWSER, async () => {
+	process.env.STAND_IN_LOCKS = join(folder, "locks");
+	try {
+		await writeFile(join(folder, "locks"), "");
+		await openScreen(DESKTOP);
+		const b = page.browser;
+		await b.wait(`document.querySelector('[data-screen-note="locked"] [data-screen-back]') !== null`);
+		assert.match(await b.text("[data-screen-note]"), /Try again/);
+		assert.match(await b.text("[data-screen-back]"), /Back to machine list/);
+		await b.click("[data-screen-back]");
+		await b.wait(`document.querySelector("[data-screen-choice] [data-screen-machine]") !== null`);
+		assert.deepEqual(b.errors, []);
+	} finally {
+		delete process.env.STAND_IN_LOCKS;
+	}
+});
+
 for (const [name, value] of [
 	["never answers", "slow"],
 	["sends no picture", "mute"],

@@ -120,9 +120,9 @@ if (news !== undefined) {
 /** How large the page shows the picture. */
 let shownSize = "";
 
-function view(id, { codecs, width, height }) {
+function view(id, { codecs, width, height, encoding }) {
 	shown = id;
-	note(`view ${codecs.join(",")} ${width > 0 && height > 0}`);
+	note(`view ${codecs.join(",")} ${width > 0 && height > 0} ${encoding ?? "auto"}`);
 	const displays = [DISPLAY];
 	if (process.env.STAND_IN_DISPLAYS === "2") displays.push({ ...DISPLAY, display: 2, name: "Studio", main: false });
 	send(3, id, json({ codec: "h264", width: 640, height: 360, displays }));

@@ -252,17 +252,17 @@ covered windows work in all of them.
   paste takes its time, and holds the others up meanwhile. On our slow test PC about one letter in 500 still went wrong in
   Notepad: look at what you typed there.
 - **The screen** is H.264, encoded by the graphics card where Windows offers that, else by the processor. The Windows view
-  request's `encoding` option can choose `auto`, `hardware`, or `software`; failures say which encoder attempts failed. A
-  display turned on
-  its side can't be shown. On a Mac's keyboard cmd is Ctrl.
+  request's `encoding` option can choose `auto`, `hardware`, or `software`; the remote desktop's options offer the same choice
+  on each device. Failures say which encoder attempts failed. A display turned on its side can't be shown. On a Mac's keyboard
+  cmd is Ctrl.
 - **Nothing on the PC shows that it is watched**, and there is no menu to end it as on a Mac. The person there can lock the
   screen: that ends every view. The driver notices the PC's own mouse and keys from its start to its end, to stay out of
   their way ([SECURITY.md](SECURITY.md)).
 
-**Tried on one virtual PC only** (Windows 11, no graphics card, emulated on another processor, so its times say nothing). Not
-tried: a real PC, any graphics card's encoder, waking a monitor that sleeps, a view that comes back once the screen is unlocked, a display that changes its
-size, several displays, scaling other than 100 %, a touchpad, a touch screen, a left-handed mouse, a keyboard layout other
-than US English, Remote Desktop, Windows 10 (the driver starts from version 2004 on), Windows on ARM.
+The Windows driver was tried on one virtual PC and on a real ThinkPad running Windows 11 with an Intel UHD 620. Not tried:
+waking a monitor that sleeps, a view that comes back once the screen is unlocked, a display that changes its size, several
+displays, scaling other than 100 %, a touchpad, a touch screen, a left-handed mouse, a keyboard layout other than US English,
+Remote Desktop, Windows 10 (the driver starts from version 2004 on), Windows on ARM.
 
 What is left on the PC: the driver, one file in `%LOCALAPPDATA%\Pi\badlogic.mac-cu\`, ended and replaced as on a Mac.
 

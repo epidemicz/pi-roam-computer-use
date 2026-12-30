@@ -19,7 +19,7 @@ import { type RefObject, useEffect, useState } from "react";
 import { FingerTrace } from "./finger-trace.ts";
 import { messages } from "./messages.ts";
 import styles from "./screen.module.css";
-import type { Measured, ScreenSession, ScreenState } from "./screen-session.ts";
+import type { EncodingMode, Measured, ScreenSession, ScreenState } from "./screen-session.ts";
 
 export type SheetProps = {
 	readonly state: ScreenState;
@@ -27,6 +27,8 @@ export type SheetProps = {
 	readonly session: RefObject<ScreenSession | undefined>;
 	readonly stage: () => HTMLElement | null;
 	readonly isTrackpad: boolean;
+	readonly encoding: EncodingMode;
+	readonly onEncoding: (encoding: EncodingMode) => void;
 	readonly onTrackpad: (isOn: boolean) => void;
 	/** Fills the pane's height with the picture, or shows all of it again. */
 	readonly onFit: () => void;
@@ -66,6 +68,8 @@ function Rows({
 	session,
 	stage,
 	isTrackpad,
+	encoding,
+	onEncoding,
 	onTrackpad,
 	onFit,
 	isFitted,
@@ -101,6 +105,17 @@ function Rows({
 					value={String(shown)}
 				/>
 			)}
+			<PickRow
+				data={{ "data-screen-encoding": "" }}
+				label={t("encoding")}
+				options={[
+					{ value: "auto", label: t("encodingAuto") },
+					{ value: "hardware", label: t("encodingHardware") },
+					{ value: "software", label: t("encodingSoftware") },
+				]}
+				value={encoding}
+				onPick={onEncoding}
+			/>
 			{isTouch && mayUse ? (
 				<SwitchRow
 					checked={isTrackpad}
