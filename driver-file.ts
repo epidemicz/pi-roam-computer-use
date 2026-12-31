@@ -13,7 +13,7 @@ import type { SystemName } from "./systems.ts";
 export type DriverPin = { readonly version: string; readonly asset: string; readonly sha256: string };
 
 /** Where releases are downloaded from: `<base>/<tag>/<asset>`. */
-const RELEASES = "https://github.com/badlogic/pi-roam-computer-use/releases/download";
+const RELEASES = "https://github.com/epidemicz/pi-roam-computer-use/releases/download";
 
 /** A driver is well below this; more is not one. */
 const DRIVER_MAX = 20 << 20;

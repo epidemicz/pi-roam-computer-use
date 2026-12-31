@@ -5,8 +5,8 @@
 		"sha256": "3b4df21cf2350b9ea9cb243042ed8c7def9d7e69f531adbf5945373dc14f4d0b"
 	},
 	"windows": {
-		"version": "driver-windows-v3",
+		"version": "driver-windows-v7",
 		"asset": "computer-use-driver-windows.exe",
-		"sha256": "04ecd2e46af23dbd26e74e1f71f446eab932858c3a2153de890087b8d070e273"
+		"sha256": "7b5782d80f684d67827f8f69a07015b589d82dc585217a84068e031f1d19675b"
 	}
 }
