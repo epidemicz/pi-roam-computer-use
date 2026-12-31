@@ -23,7 +23,10 @@ use windows::Win32::Graphics::Gdi::{
 	DISPLAY_DEVICEW, DMDO_90, DMDO_270, DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, EnumDisplayDevicesW,
 	EnumDisplaySettingsExW, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR, MONITORINFO, SRCCOPY, SelectObject,
 };
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::Win32::UI::WindowsAndMessaging::{
+	CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, HICON, ICONINFO,
+	MONITORINFOF_PRIMARY,
+};
 use windows::core::{Interface, PCWSTR, Result};
 
 use crate::changes::{Rect, differing};
@@ -482,6 +485,8 @@ struct GdiCapture {
 	context: HDC,
 	bitmap: HBITMAP,
 	old: HGDIOBJ,
+	/// Where this display sits in the desktop, for the cursor's screen coordinates.
+	area: RECT,
 	bits: *mut u8,
 	/// The last picture, for finding what changed without DXGI's dirty rectangles.
 	previous: Pixels,
@@ -553,6 +558,7 @@ impl GdiCapture {
 				context,
 				bitmap,
 				old,
+				area: display.area,
 				bits: bits.cast::<u8>(),
 				previous: picture.clone(),
 				shown: picture,
@@ -577,6 +583,8 @@ impl GdiCapture {
 				SRCCOPY | CAPTUREBLT,
 			)?;
 		}
+		// GDI copies the desktop, not the cursor. Draw it into this memory bitmap only.
+		self.draw_pointer();
 		let bits = unsafe { std::slice::from_raw_parts(self.bits, self.shown.bytes.len()) };
 		self.shown.bytes.copy_from_slice(bits);
 		let new = if self.first {
@@ -593,6 +601,42 @@ impl GdiCapture {
 		self.previous.clone_from(&self.shown);
 		self.at = clock::micros(None);
 		Ok(new)
+	}
+
+	/// Draws the visible cursor at its hotspot, without changing the screen itself.
+	fn draw_pointer(&self) {
+		unsafe {
+			let mut about = CURSORINFO {
+				cbSize: size_of::<CURSORINFO>() as u32,
+				..Default::default()
+			};
+			if GetCursorInfo(&mut about).is_err() || about.flags.0 & CURSOR_SHOWING.0 == 0 || about.hCursor.is_invalid()
+			{
+				return;
+			}
+			let cursor = HICON(about.hCursor.0);
+			let mut icon = ICONINFO::default();
+			let (hotspot_x, hotspot_y) = if GetIconInfo(cursor, &mut icon).is_ok() {
+				let at = (icon.xHotspot as i32, icon.yHotspot as i32);
+				// GetIconInfo returns bitmaps that the caller must release.
+				let _ = DeleteObject(icon.hbmMask.into());
+				let _ = DeleteObject(icon.hbmColor.into());
+				at
+			} else {
+				(0, 0)
+			};
+			let _ = DrawIconEx(
+				self.context,
+				about.ptScreenPos.x - self.area.left - hotspot_x,
+				about.ptScreenPos.y - self.area.top - hotspot_y,
+				cursor,
+				0,
+				0,
+				0,
+				None,
+				DI_NORMAL,
+			);
+		}
 	}
 
 	fn next(&mut self, patience: u32) -> Next {
